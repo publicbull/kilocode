@@ -1,20 +1,20 @@
 import crypto from "crypto"
 import * as vscode from "vscode"
-import { t } from "./shims/i18n"
+import { t } from "../i18n"
 import { TelemetryProxy, TelemetryEventName } from "../telemetry"
 import { AutocompleteStatusBar } from "./AutocompleteStatusBar"
 import { AutocompleteCodeActionProvider } from "./AutocompleteCodeActionProvider"
 import { AutocompleteInlineCompletionProvider } from "./classic-auto-complete/AutocompleteInlineCompletionProvider"
 import { AutocompleteTelemetry } from "./classic-auto-complete/AutocompleteTelemetry"
-import { NextEditInlineCompletionProvider } from "./next-edit/NextEditInlineCompletionProvider"
-import { disposeLog } from "./next-edit/log"
-import { NextEditSuggestionManager } from "./next-edit/NextEditSuggestionManager"
-import { toAllowedMercuryRecentSnippets } from "./next-edit/recentSnippetsAdapter"
 import type { KiloConnectionService } from "../cli-backend"
 import { hasValidCredentials } from "./fim"
 import { DEFAULT_AUTOCOMPLETE_MODEL, getAutocompleteModel } from "../../shared/autocomplete-models"
 
 const CONFIG_SECTION = "kilo-code.new.autocomplete"
+
+export function selector(): vscode.DocumentSelector {
+  return [{ scheme: "file" }, { scheme: "vscode-notebook-cell" }]
+}
 
 export interface AutocompleteServiceSettings {
   enableAutoTrigger?: boolean
@@ -65,15 +65,10 @@ export class AutocompleteServiceManager {
   // VSCode Providers
   public readonly codeActionProvider: AutocompleteCodeActionProvider
   public readonly inlineCompletionProvider: AutocompleteInlineCompletionProvider
-  public readonly nextEditProvider: NextEditInlineCompletionProvider
-  public readonly nextEditSuggestionManager: NextEditSuggestionManager
   private inlineCompletionProviderDisposable: vscode.Disposable | null = null
-  private inlineCompletionProviderKind: "classic" | "next-edit" | null = null
   private unsubscribeState: (() => void) | null = null
   private unsubscribeEvent: (() => void) | null = null
-  // Resolved copy of the classic provider's ignore controller for synchronous
-  // snippet filtering. Null until the async initialize() resolves.
-  private ignoreControllerSync: { validateAccess(fsPath: string): boolean } | null = null
+  private readonly config: vscode.Disposable
 
   constructor(context: vscode.ExtensionContext, connectionService: KiloConnectionService) {
     if (AutocompleteServiceManager._instance) {
@@ -100,52 +95,6 @@ export class AutocompleteServiceManager {
       new AutocompleteTelemetry(),
       (status) => this.handleFatalAutocompleteError(status),
     )
-    // Cache the resolved ignore controller for synchronous snippet filtering.
-    void this.inlineCompletionProvider.ignoreController.then((ic) => {
-      this.ignoreControllerSync = ic
-    })
-
-    this.nextEditSuggestionManager = new NextEditSuggestionManager()
-    this.nextEditProvider = new NextEditInlineCompletionProvider({
-      connectionService,
-      suggestionManager: this.nextEditSuggestionManager,
-      getModelSelection: () => {
-        const info = getAutocompleteModel(this.settings?.provider, this.settings?.model)
-        return { providerId: info.providerID, modelId: info.modelID }
-      },
-      isFileAllowed: async (fsPath) => {
-        const ignore = await this.inlineCompletionProvider.ignoreController
-        return ignore.validateAccess(fsPath)
-      },
-      getRecentlyViewedSnippets: () => {
-        // Reuse the LRU populated by the classic provider — keeps a single
-        // RecentlyVisitedRangesService instance instead of double-tracking.
-        // Suppress snippets until access checks are available, then include
-        // only content explicitly approved by the ignore controller.
-        const raw = this.inlineCompletionProvider.recentlyVisitedRangesService.getSnippets()
-        const ignore = this.ignoreControllerSync
-        if (!ignore) return []
-        return toAllowedMercuryRecentSnippets(raw, (path) => ignore.validateAccess(path))
-      },
-      onFatalError: (status) => this.handleFatalAutocompleteError(status),
-      onSuggestion: (event) => {
-        const eventName =
-          event.status === "error"
-            ? TelemetryEventName.AUTOCOMPLETE_LLM_REQUEST_FAILED
-            : event.shown
-              ? TelemetryEventName.AUTOCOMPLETE_LLM_SUGGESTION_RETURNED
-              : TelemetryEventName.AUTOCOMPLETE_LLM_REQUEST_COMPLETED
-        TelemetryProxy.capture(eventName, {
-          mode: "next-edit",
-          model: getAutocompleteModel(this.settings?.provider, this.settings?.model).id,
-          latencyMs: event.latencyMs,
-          inputTokens: event.inputTokens,
-          outputTokens: event.outputTokens,
-          shown: event.shown,
-          errorStatus: event.errorStatus,
-        })
-      },
-    })
 
     // Reload when CLI backend connection state changes so autocomplete
     // picks up the connected state even if it wasn't ready at startup.
@@ -163,6 +112,12 @@ export class AutocompleteServiceManager {
       (event) => event.type === "global.disposed",
       () => this.inlineCompletionProvider.resetBackoff(),
     )
+
+    this.config = vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("kilo-code.new.language")) {
+        this.updateStatusBar()
+      }
+    })
 
     void this.load()
   }
@@ -192,47 +147,19 @@ export class AutocompleteServiceManager {
    */
   private async ensureInlineCompletionProviderRegistration() {
     const shouldBeRegistered = (this.settings?.enableAutoTrigger ?? false) && !this.isSnoozed()
-    const info = getAutocompleteModel(this.settings?.provider, this.settings?.model)
-    const desiredKind: "classic" | "next-edit" = info.kind === "edit" ? "next-edit" : "classic"
-
-    // Mode change while still enabled requires a swap: tear down the old
-    // registration so the new provider takes over.
-    if (
-      shouldBeRegistered &&
-      this.inlineCompletionProviderKind !== null &&
-      this.inlineCompletionProviderKind !== desiredKind
-    ) {
-      if (this.inlineCompletionProviderKind === "next-edit") this.nextEditSuggestionManager.clear()
-      this.inlineCompletionProviderDisposable?.dispose()
-      this.inlineCompletionProviderDisposable = null
-      this.inlineCompletionProviderKind = null
-    }
-
-    if (!shouldBeRegistered && this.inlineCompletionProviderKind === "next-edit") {
-      this.nextEditSuggestionManager.clear()
-    }
     const isRegistered = this.inlineCompletionProviderDisposable !== null
     if (shouldBeRegistered === isRegistered) return
 
     if (!shouldBeRegistered) {
       this.inlineCompletionProviderDisposable!.dispose()
       this.inlineCompletionProviderDisposable = null
-      this.inlineCompletionProviderKind = null
       return
     }
 
-    const provider: vscode.InlineCompletionItemProvider =
-      desiredKind === "next-edit" ? this.nextEditProvider : this.inlineCompletionProvider
     this.inlineCompletionProviderDisposable = vscode.languages.registerInlineCompletionItemProvider(
-      { scheme: "file" },
-      provider,
+      selector(),
+      this.inlineCompletionProvider,
     )
-    this.inlineCompletionProviderKind = desiredKind
-  }
-
-  /** Which provider is currently registered (`null` if none). */
-  public get currentMode(): "classic" | "next-edit" | null {
-    return this.inlineCompletionProviderKind
   }
 
   public async disable() {
@@ -452,22 +379,16 @@ export class AutocompleteServiceManager {
     this.unsubscribeState = null
     this.unsubscribeEvent?.()
     this.unsubscribeEvent = null
+    this.config.dispose()
 
     // Dispose inline completion provider registration
     if (this.inlineCompletionProviderDisposable) {
       this.inlineCompletionProviderDisposable.dispose()
       this.inlineCompletionProviderDisposable = null
-      this.inlineCompletionProviderKind = null
     }
 
     // Dispose inline completion provider resources
     this.inlineCompletionProvider.dispose()
-    this.nextEditProvider.dispose()
-    this.nextEditSuggestionManager.dispose()
-
-    // Drop the dedicated Next Edit OutputChannel so it doesn't leak across
-    // extension reloads.
-    disposeLog()
 
     // Clear singleton instance
     AutocompleteServiceManager._instance = null

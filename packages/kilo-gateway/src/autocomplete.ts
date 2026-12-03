@@ -1,4 +1,4 @@
-export type AutocompleteProviderID = "kilo" | "mistral" | "inception"
+export type AutocompleteProviderID = "kilo" | "mistral"
 export type DirectAutocompleteProviderID = Exclude<AutocompleteProviderID, "kilo">
 
 export interface AutocompleteModelDef {
@@ -18,12 +18,6 @@ export interface AutocompleteModelDef {
   readonly directProvider?: DirectAutocompleteProviderID
   /** Request temperature. */
   readonly temperature: number
-  /**
-   * Which gateway endpoint this model targets. Defaults to "fim" if omitted
-   * (back-compat with existing entries). Models with `kind: "edit"` route
-   * through `/kilo/edit` and use Mercury's Next Edit pipeline.
-   */
-  readonly kind?: "fim" | "edit"
 }
 
 const models: AutocompleteModelDef[] = [
@@ -37,28 +31,6 @@ const models: AutocompleteModelDef[] = [
     temperature: 0.2,
   },
   {
-    id: "kilo/inception/mercury-edit-2",
-    modelID: "inception/mercury-edit-2",
-    label: "Mercury Edit 2 (FIM)",
-    providerID: "kilo",
-    provider: "Kilo Gateway",
-    requestModel: "inception/mercury-edit-2",
-    temperature: 0,
-  },
-  {
-    // Same wire-level model as `kilo/inception/mercury-edit-2`, but routed
-    // through the Kilo Gateway's Next Edit endpoint instead of FIM. Picked by
-    // users who want multi-line next-edit predictions with the jump-to-edit UX.
-    id: "kilo/inception/mercury-next-edit",
-    modelID: "inception/mercury-next-edit",
-    label: "Mercury Edit 2 (Next Edit)",
-    providerID: "kilo",
-    provider: "Kilo Gateway",
-    requestModel: "inception/mercury-edit-2",
-    temperature: 0,
-    kind: "edit",
-  },
-  {
     id: "mistral/codestral-2508",
     modelID: "codestral-2508",
     label: "Codestral",
@@ -67,30 +39,6 @@ const models: AutocompleteModelDef[] = [
     requestModel: "codestral-2508",
     directProvider: "mistral",
     temperature: 0.2,
-  },
-  {
-    id: "inception/mercury-edit-2",
-    modelID: "mercury-edit-2",
-    label: "Mercury Edit 2 (FIM)",
-    providerID: "inception",
-    provider: "Inception",
-    requestModel: "mercury-edit-2",
-    directProvider: "inception",
-    temperature: 0,
-  },
-  {
-    // Same wire-level model as `mercury-edit-2`, but routed through the
-    // Mercury Edit 2 (Next Edit) endpoint instead of FIM. Picked by users who want
-    // multi-line next-edit predictions with the jump-to-edit UX.
-    id: "inception/mercury-next-edit",
-    modelID: "mercury-next-edit",
-    label: "Mercury Edit 2 (Next Edit)",
-    providerID: "inception",
-    provider: "Inception",
-    requestModel: "mercury-edit-2",
-    directProvider: "inception",
-    temperature: 0,
-    kind: "edit",
   },
 ]
 
@@ -111,19 +59,14 @@ export const DEFAULT_AUTOCOMPLETE_MODEL: AutocompleteModelDef = (() => {
   return found
 })()
 
-const aliases: Record<string, string> = {
-  "inception/mercury-edit": "inception/mercury-edit-2",
-}
-
 export function getAutocompleteModel(provider?: string, model?: string): AutocompleteModelDef {
   // When provider is unset, always default to Kilo Gateway. Direct-provider
   // use must be opted into explicitly via the provider setting — never inferred
   // from a model name, since the same plain model id can exist on multiple
   // providers and we don't want to silently route legacy settings to BYOK.
   const pid = provider ?? "kilo"
-  const mid = aliases[model ?? ""] ?? model
   for (const m of models) {
-    if (m.providerID === pid && m.modelID === mid) return m
+    if (m.providerID === pid && m.modelID === model) return m
   }
   return DEFAULT_AUTOCOMPLETE_MODEL
 }
@@ -142,6 +85,5 @@ export function validAutocompleteProvider(value: unknown) {
 
 export function validAutocompleteModel(value: unknown) {
   if (typeof value !== "string") return false
-  const resolved = aliases[value] ?? value
-  return models.some((m) => m.modelID === resolved)
+  return models.some((m) => m.modelID === value)
 }
